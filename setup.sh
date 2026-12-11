@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================
-#  Скрипт базовой настройки и hardening Linux-сервера (v2)
+#  Скрипт базовой настройки и hardening Linux-сервера (v3)
 #  Поддержка: Ubuntu 20.04/22.04/24.04, Debian 11/12
 #  Запуск: строго от имени root, в интерактивном терминале
 #
@@ -9,25 +9,29 @@
 #    ./setup.sh --check   # только предварительный анализ, без изменений
 #    ./setup.sh -c        # короткий синоним --check
 #
-#  Изменения по итогам аудита безопасности:
-#    1.  sudo по умолчанию С ПАРОЛЕМ; NOPASSWD — только явный выбор
-#    2.  SSH-ключ генерируется с passphrase (интерактивно, мимо лога);
-#        приватный ключ НЕ копируется в plaintext-файл, предлагается
-#        scp + shred
-#    3.  Отключение пароля и перезагрузка — только после подтверждения
-#        успешного входа в НОВОЙ сессии
-#    4.  Watchdog: автооткат SSH-конфига через 10 минут, если вход
-#        не подтверждён (защита от потери доступа)
-#    5.  ufw limit вместо allow для SSH (rate-limit против brute-force)
-#    6.  Точные regex для портов (22 больше не матчится внутри 2222)
-#    7.  Таймаут ожидания dpkg; ошибки apt не игнорируются молча
-#    8.  Детект контейнеров; мягкие swap/sysctl
-#    9.  ChallengeResponseAuthentication вместо KbdInteractive
-#        (совместимость с OpenSSH 8.2/8.4: Ubuntu 20.04, Debian 11)
-#    10. AllowUsers не отрезает существующих пользователей с ключами
-#        и root при PermitRootLogin=prohibit-password
-#    11. sudo и python3-systemd в зависимостях; ignoreip += IP админа
-#    12. Проверка занятости нового порта прямо перед рестартом (TOCTOU)
+#  Исправления v3 (по итогам ревью v2):
+#    1.  Port записывается в hardening-конфиг ВСЕГДА (кастомный порт
+#        больше не теряется при отказе от смены порта)
+#    2.  Существующие AllowUsers/AllowGroups сохраняются; новый
+#        пользователь добавляется в них, а не заменяет их
+#    3.  UFW больше не сбрасывается/выключается заранее: правила
+#        применяются только после финального подтверждения;
+#        user.rules/user6.rules бэкапятся и восстанавливаются при сбое
+#    4.  Watchdog не откатывает конфиг, пока основной скрипт ещё жив
+#        (гонка с интерактивными шагами устранена); kill по PID
+#        проверяется через /proc/<pid>/cmdline
+#    5.  Trap INT/TERM: спиннер-сирота больше не остаётся после Ctrl-C
+#    6.  apt-get full-upgrade вместо upgrade (обновления ядра не held back)
+#    7.  Новый SSH-порт выбирается ВНЕ ephemeral-диапазона
+#    8.  Swap создаётся только при достаточном месте; fstab с nofail
+#    9.  confirm принимает y/yes/д/да
+#    10. PUBLIC_IP уточняется после установки curl/wget
+#    11. sed-комментирование конфликтов не трогает Match-блоки
+#    12. rp_filter=2 (loose) вместо strict — не ломает VPN/мультихоминг
+#    13. flock от параллельного запуска; лог 600 и без ANSI-кодов
+#    14. Проверка входа по ключу с -o PasswordAuthentication=no
+#    15. 80/443 открываются только по явному согласию
+#    16. Проверка пустой passphrase у сгенерированного ключа
 # ============================================================
 
 set -Euo pipefail
@@ -36,6 +40,8 @@ set -Euo pipefail
 CHECK_MODE=0
 case "${1:-}" in
     --check|-c) CHECK_MODE=1 ;;
+    "") : ;;
+    *) echo "Неизвестный аргумент: $1 (игнорируется). Доступно: --check|-c" >&2 ;;
 esac
 
 # ---------- Цвета для вывода ----------
@@ -44,9 +50,12 @@ BLUE='\033[0;34m';  CYAN='\033[0;36m';   NC='\033[0m'
 
 # ---------- Логирование ----------
 LOG_FILE="/var/log/server-hardening.log"
+touch "$LOG_FILE" 2>/dev/null || true
+chmod 600 "$LOG_FILE" 2>/dev/null || true
 
 exec 3>&1 4>&2
-exec > >(tee -a "$LOG_FILE") 2>&1
+# Консоль получает цветной вывод, в лог пишется версия без ANSI-кодов.
+exec > >(tee >(sed -u -E 's/\x1B\[[0-9;]*[mK]//g' >> "$LOG_FILE")) 2>&1
 
 SPINNER_ENABLED=0
 if [ -t 3 ]; then
@@ -54,6 +63,7 @@ if [ -t 3 ]; then
 fi
 
 SCRIPT_START=$(date +%s)
+HB_PID=""
 
 log()  { echo -e "${GREEN}[+]${NC} $*"; }
 warn() { echo -e "${YELLOW}[!]${NC} $*"; }
@@ -61,7 +71,8 @@ err()  { echo -e "${RED}[x]${NC} $*"; }
 info() { echo -e "${BLUE}[i]${NC} $*"; }
 
 # Глобальный обработчик ошибок (-E: trap наследуется функциями).
-trap 'err "Непредвиденная ошибка в строке $LINENO. Лог: $LOG_FILE. Соединение НЕ перезапущено. Проверьте: sshd -t"' ERR
+# Без set -e скрипт продолжает работу; сообщение честное, без ложных гарантий.
+trap 'err "Непредвиденная ошибка в строке $LINENO. Скрипт продолжает работу. Проверьте лог: $LOG_FILE и sshd -t"' ERR
 
 # ---------- Управление шагами ----------
 STEP=0; TOTAL_STEPS=10; START_TIME=0
@@ -112,18 +123,19 @@ _heartbeat() {
 
 run_timed() {
     local desc="$1"; shift
-    local start end rc hb_pid
+    local start end rc
     echo -e "  ${CYAN}↳${NC} $desc"
     start=$(date +%s)
 
     _heartbeat "$desc" "$start" &
-    hb_pid=$!
+    HB_PID=$!
 
     rc=0
     "$@" >> "$LOG_FILE" 2>&1 || rc=$?
 
-    kill "$hb_pid" 2>/dev/null || true
-    wait "$hb_pid" 2>/dev/null || true
+    kill "$HB_PID" 2>/dev/null || true
+    wait "$HB_PID" 2>/dev/null || true
+    HB_PID=""
 
     if [ "$SPINNER_ENABLED" -eq 1 ]; then
         printf '\r\033[K' >&3 2>/dev/null || true
@@ -144,10 +156,11 @@ step_done() {
 }
 
 # ---------- Вспомогательные функции ----------
+# Принимает y/yes/д/да в любом регистре.
 confirm() {
     local prompt="$1" answer
     read -r -p "$(echo -e "${YELLOW}${prompt} [y/N]: ${NC}")" answer < /dev/tty || true
-    [[ "$answer" =~ ^[Yy]$ ]]
+    [[ "$answer" =~ ^([Yy]([Ee][Ss])?|[Дд]([Аа])?)$ ]]
 }
 
 pad_right() {
@@ -203,7 +216,7 @@ port_is_listening() {
     grep -q ":${port} " <<< "$out"
 }
 
-# FIX: точное совпадение порта — "22/tcp" не должен матчиться в "2222/tcp".
+# Точное совпадение порта: "22/tcp" не матчится внутри "2222/tcp".
 ufw_has_rule() {
     local port="$1"
     local rules
@@ -242,28 +255,37 @@ service_restart_or_reload_ssh() {
     sshd -t || { err "sshd -t не проходит. Перезапуск отменён."; return 1; }
 
     if systemctl restart "$unit" 2>/dev/null; then
-        log "SSH перезапущен (restart, $unit)"
-        local i
+        local i found=0
         for i in $(seq 1 10); do
-            if pgrep -x sshd >/dev/null 2>&1; then
-                sleep 1
-                return 0
-            fi
+            if pgrep -x sshd >/dev/null 2>&1; then found=1; break; fi
             sleep 0.5
         done
-        return 0
+        if [ "$found" -eq 1 ]; then
+            sleep 1
+            log "SSH перезапущен (restart, $unit)"
+            return 0
+        fi
+        err "Сервис перезапущен, но процесс sshd не появился за 5 сек."
+        return 1
     fi
 
     err "Не удалось перезапустить SSH!"; return 1
 }
 
 get_public_ip() {
-    curl -4 -fsS --max-time 5 https://ifconfig.me 2>/dev/null \
-      || curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null \
-      || echo "unknown"
+    if command -v curl >/dev/null 2>&1; then
+        curl -4 -fsS --max-time 5 https://ifconfig.me 2>/dev/null \
+          || curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null \
+          || echo "unknown"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -4 -qO- --timeout=5 https://ifconfig.me 2>/dev/null \
+          || wget -4 -qO- --timeout=5 https://api.ipify.org 2>/dev/null \
+          || echo "unknown"
+    else
+        echo "unknown"
+    fi
 }
 
-# ---------- FIX: sudo с паролем по умолчанию ----------
 # Интерактивная установка пароля (ввод идёт мимо лога, прямо в tty).
 set_user_password() {
     local u="$1" i
@@ -294,14 +316,16 @@ install_nopasswd() {
     fi
 }
 
-# ---------- FIX: снимок конфигурации + ручной откат ----------
+# ---------- Снимок конфигурации + ручной откат ----------
 SNAP_DIR=""
 create_snapshot() {
     SNAP_DIR="/root/hardening-backup-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$SNAP_DIR"
     cp -a "$SSHD_CONFIG" "$SNAP_DIR/sshd_config"
     cp -a "$SSHD_DIR" "$SNAP_DIR/sshd_config.d"
-    [ -f /etc/fail2ban/jail.local ] && cp -a /etc/fail2ban/jail.local "$SNAP_DIR/"
+    if [ -f /etc/fail2ban/jail.local ]; then
+        cp -a /etc/fail2ban/jail.local "$SNAP_DIR/"
+    fi
     ufw status numbered > "$SNAP_DIR/ufw-status.txt" 2>/dev/null || true
     cat > "$SNAP_DIR/rollback.sh" <<RB
 #!/bin/bash
@@ -329,28 +353,57 @@ restore_ssh_snapshot() {
     rm -f "$HARDENING_CONF"
 }
 
-# ---------- FIX: watchdog автоотката SSH ----------
+# ---------- Watchdog автоотката SSH ----------
 WATCHDOG_DIR="/root/.ssh-hardening-watchdog"
 WATCHDOG_CANCEL="$WATCHDOG_DIR/cancel"
-WATCHDOG_TIMEOUT=600   # 10 минут на проверку входа
+WATCHDOG_TIMEOUT=600   # 10 минут на проверку входа ПОСЛЕ завершения скрипта
+
+# kill только если PID действительно принадлежит нашему watchdog (защита от reuse PID).
+kill_watchdog_pid() {
+    local pid="${1:-}"
+    [ -n "$pid" ] || return 0
+    case "$pid" in (*[!0-9]*|'') return 0 ;; esac
+    if [ -r "/proc/$pid/cmdline" ] \
+       && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'hardening-watchdog/watchdog.sh'; then
+        kill "$pid" 2>/dev/null || true
+    fi
+    return 0
+}
 
 arm_ssh_watchdog() {
     mkdir -p "$WATCHDOG_DIR"
     rm -f "$WATCHDOG_CANCEL"
-    # Убиваем watchdog предыдущего запуска, если он ещё спит.
     if [ -f "$WATCHDOG_DIR/pid" ]; then
         local oldpid
         oldpid="$(cat "$WATCHDOG_DIR/pid" 2>/dev/null || true)"
-        [ -n "$oldpid" ] && kill "$oldpid" 2>/dev/null || true
+        kill_watchdog_pid "$oldpid"
     fi
     cat > "$WATCHDOG_DIR/watchdog.sh" <<WD
 #!/bin/bash
-sleep $WATCHDOG_TIMEOUT
-[ -f "$WATCHDOG_CANCEL" ] && exit 0
-cp -a "$SNAP_DIR/sshd_config" /etc/ssh/sshd_config
-cp -a "$SNAP_DIR/sshd_config.d/." /etc/ssh/sshd_config.d/ 2>/dev/null || true
+# Автооткат SSH-конфигурации, если вход не был подтверждён.
+MAIN_PID=$$
+TIMEOUT=$WATCHDOG_TIMEOUT
+CANCEL="$WATCHDOG_CANCEL"
+SNAP="$SNAP_DIR"
+OLD_PORT="${CUR_SSH_PORT}"
+NEW_PORT="${NEW_SSH_PORT}"
+
+sleep "\$TIMEOUT"
+[ -f "\$CANCEL" ] && exit 0
+# Пока основной скрипт ещё работает (идут интерактивные шаги) — НЕ откатываем.
+while kill -0 "\$MAIN_PID" 2>/dev/null; do
+    [ -f "\$CANCEL" ] && exit 0
+    sleep 10
+done
+[ -f "\$CANCEL" ] && exit 0
+
+cp -a "\$SNAP/sshd_config" /etc/ssh/sshd_config
+cp -a "\$SNAP/sshd_config.d/." /etc/ssh/sshd_config.d/ 2>/dev/null || true
 rm -f /etc/ssh/sshd_config.d/00-hardening.conf
-ufw allow ${CUR_SSH_PORT}/tcp comment 'SSH rollback' 2>/dev/null || true
+if [ -n "\$NEW_PORT" ] && [ "\$NEW_PORT" != "\$OLD_PORT" ]; then
+    ufw --force delete limit "\$NEW_PORT"/tcp >/dev/null 2>&1 || true
+fi
+ufw allow "\$OLD_PORT"/tcp comment 'SSH rollback' >/dev/null 2>&1 || true
 if sshd -t; then
     systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null
     logger -t hardening-watchdog "SSH config auto-rollback executed (login not confirmed)"
@@ -359,11 +412,11 @@ else
 fi
 WD
     chmod 700 "$WATCHDOG_DIR/watchdog.sh"
-    # fd 3/4 закрываем, чтобы watchdog не держал терминал после выхода скрипта.
-    nohup bash "$WATCHDOG_DIR/watchdog.sh" >/dev/null 2>&1 3>&- 4>&- < /dev/null &
+    # fd 3/4/9 закрываем, чтобы watchdog не держал терминал и lock после выхода скрипта.
+    nohup bash "$WATCHDOG_DIR/watchdog.sh" >/dev/null 2>&1 3>&- 4>&- 9>&- < /dev/null &
     echo $! > "$WATCHDOG_DIR/pid"
     disown 2>/dev/null || true
-    log "Watchdog: автооткат SSH через $((WATCHDOG_TIMEOUT / 60)) мин, если вход не подтверждён."
+    log "Watchdog: автооткат SSH через $((WATCHDOG_TIMEOUT / 60)) мин после завершения скрипта, если вход не подтверждён."
     info "Отменить автооткат вручную: touch $WATCHDOG_CANCEL"
 }
 
@@ -372,7 +425,7 @@ cancel_watchdog() {
     mkdir -p "$WATCHDOG_DIR" 2>/dev/null || true
     touch "$WATCHDOG_CANCEL" 2>/dev/null || true
     if [ -f "$WATCHDOG_DIR/pid" ]; then
-        kill "$(cat "$WATCHDOG_DIR/pid" 2>/dev/null)" 2>/dev/null || true
+        kill_watchdog_pid "$(cat "$WATCHDOG_DIR/pid" 2>/dev/null || true)"
         rm -f "$WATCHDOG_DIR/pid"
     fi
     log "Watchdog автоотката отключён (${reason})."
@@ -380,29 +433,112 @@ cancel_watchdog() {
 
 warn_watchdog_hint() {
     [ -n "${SNAP_DIR:-}" ] || return 0
-    warn "Watchdog откатит SSH-конфиг примерно через $((WATCHDOG_TIMEOUT / 60)) мин."
+    warn "Watchdog откатит SSH-конфиг через $((WATCHDOG_TIMEOUT / 60)) мин после завершения скрипта."
     warn "  Оставить текущий конфиг: touch $WATCHDOG_CANCEL"
     warn "  Откатить немедленно:     bash $SNAP_DIR/rollback.sh"
+}
+
+finish() {
+    exec 1>&3 2>&1
+    wait 2>/dev/null || true
+    exit "${1:-0}"
 }
 
 die() {
     err "$*"
     warn_watchdog_hint
-    exec 1>&3 2>&1
-    wait 2>/dev/null || true
-    exit 1
+    finish 1
 }
 
-# ---------- FIX: обязательная проверка входа по ключу ----------
+# Ctrl-C / kill: убираем спиннер, не оставляем сирот.
+on_interrupt() {
+    if [ -n "$HB_PID" ]; then
+        kill "$HB_PID" 2>/dev/null || true
+        wait "$HB_PID" 2>/dev/null || true
+        HB_PID=""
+    fi
+    echo ""
+    warn "Прервано пользователем (SIGINT/SIGTERM)."
+    warn_watchdog_hint
+    finish 130
+}
+trap on_interrupt INT TERM
+
+# ---------- Обязательная проверка входа по ключу ----------
 ssh_login_gate() {
     local user="$1" port="$2"
     echo ""
     echo -e "${YELLOW}ОБЯЗАТЕЛЬНАЯ ПРОВЕРКА ДОСТУПА:${NC}"
     echo -e "  Откройте НОВОЕ окно терминала (это НЕ закрывайте!) и выполните:"
-    echo -e "  ${GREEN}ssh -p ${port} ${user}@${PUBLIC_IP}${NC}"
-    echo -e "  Убедитесь, что вход по ключу выполняется успешно."
+    echo -e "  ${GREEN}ssh -p ${port} -o PasswordAuthentication=no -o PreferredAuthentications=publickey ${user}@${PUBLIC_IP}${NC}"
+    echo -e "  (опции запрещают вход по паролю — проверяется именно КЛЮЧ)"
     echo ""
     confirm "Вход по ключу в НОВОМ окне прошёл успешно?"
+}
+
+# ---------- Комментирование конфликтующих директив (вне Match-блоков) ----------
+# Регистронезависимо; Match-блоки и всё после первого Match не трогаем.
+CONFLICT_KEYS='^[ \t]*(passwordauthentication|permitrootlogin|pubkeyauthentication|kbdinteractiveauthentication|challengeresponseauthentication|allowusers|allowgroups|port)[ \t]'
+
+comment_conflicts() {
+    local f="$1" tmp
+    tmp="$(mktemp)"
+    awk -v re="$CONFLICT_KEYS" '
+        BEGIN { m = 0 }
+        tolower($0) ~ /^[ \t]*match([ \t]|$)/ { m = 1 }
+        {
+            if (!m && tolower($0) ~ re) print "# [hardening] " $0
+            else print $0
+        }
+    ' "$f" > "$tmp"
+    if ! cmp -s "$f" "$tmp"; then
+        backup_file "$f"
+        cat "$tmp" > "$f"
+        info "Закомментированы конфликтующие директивы (вне Match-блоков): $f"
+    fi
+    rm -f "$tmp"
+}
+
+# ---------- UFW: применение и откат ----------
+UFW_WAS_ACTIVE=0
+OPEN_WEB=0
+CURRENT_SSH_PORT=""
+FINAL_UFW_SSH_PORT=""
+
+restore_ufw_backup() {
+    [ -n "$SNAP_DIR" ] || return 0
+    if [ -f "$SNAP_DIR/user.rules" ]; then
+        cp -a "$SNAP_DIR/user.rules" /etc/ufw/user.rules
+        if [ -f "$SNAP_DIR/user6.rules" ]; then
+            cp -a "$SNAP_DIR/user6.rules" /etc/ufw/user6.rules
+        fi
+    fi
+    if [ "$UFW_WAS_ACTIVE" -eq 1 ]; then
+        ufw --force enable >/dev/null 2>&1 || true
+    else
+        ufw disable >/dev/null 2>&1 || true
+    fi
+}
+
+apply_ufw_rules() {
+    sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw || echo 'IPV6=yes' >> /etc/default/ufw
+    ufw --force reset >/dev/null 2>&1 || true
+    ufw default deny incoming   || return 1
+    ufw default allow outgoing  || return 1
+    ufw default deny routed     || return 1
+    # Старый порт открываем ДО рестарта и держим до подтверждения входа.
+    if [ -n "$NEW_SSH_PORT" ] && [ "$CURRENT_SSH_PORT" != "$NEW_SSH_PORT" ]; then
+        ufw limit "${CURRENT_SSH_PORT}"/tcp comment 'SSH OLD (temp)' || return 1
+        warn "Временно открыт старый порт ${CURRENT_SSH_PORT} (limit)."
+    fi
+    ufw limit "${FINAL_UFW_SSH_PORT}"/tcp comment 'SSH' || return 1
+    if [ "$OPEN_WEB" -eq 1 ]; then
+        ufw allow 80/tcp  comment 'HTTP' || return 1
+        ufw allow 443/tcp comment 'HTTPS' || return 1
+        ufw allow 443/udp comment 'QUIC' || return 1
+    fi
+    ufw_has_rule "$FINAL_UFW_SSH_PORT" || return 1
+    return 0
 }
 
 # ============================================================
@@ -411,14 +547,22 @@ ssh_login_gate() {
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     err "Запустите скрипт от имени root"; exit 1
 fi
-[ -f /etc/os-release ] || { err "/etc/os-release отсутствует"; exit 1; }
+[ -f /etc/os-release ] || { err "/etc/os-release отсутствует"; finish 1; }
 
-# FIX: скрипт интерактивный — без tty полноценный прогон невозможен.
+# Скрипт интерактивный — без tty полноценный прогон невозможен.
 if [ "$CHECK_MODE" -eq 0 ]; then
     if ! (: < /dev/tty) 2>/dev/null; then
         err "Нужен интерактивный терминал (/dev/tty недоступен)."
         err "Запустите скрипт в обычном SSH-сеансе, не через cron/pipe."
-        exit 1
+        finish 1
+    fi
+    # Защита от параллельного запуска.
+    LOCK_FILE="/run/lock/server-hardening.lock"
+    touch "$LOCK_FILE" 2>/dev/null || LOCK_FILE="/tmp/server-hardening.lock"
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        err "Другой экземпляр скрипта уже запущен (lock: $LOCK_FILE)."
+        finish 1
     fi
 fi
 
@@ -427,23 +571,23 @@ fi
 OS_ID="${ID:-unknown}"; OS_VER="${VERSION_ID:-unknown}"
 case "$OS_ID" in
     ubuntu|debian) : ;;
-    *) warn "ОС '$OS_ID' не тестировалась"; confirm "Продолжить?" || exit 1 ;;
+    *) warn "ОС '$OS_ID' не тестировалась"; confirm "Продолжить?" || finish 1 ;;
 esac
 log "ОС: ${PRETTY_NAME:-$OS_ID $OS_VER}"
 export DEBIAN_FRONTEND=noninteractive
 
-# FIX: детект виртуализации/контейнеров.
+# Детект виртуализации/контейнеров.
 VIRT="$(systemd-detect-virt 2>/dev/null || echo unknown)"
 IS_CONTAINER=0
 if systemd-detect-virt --container --quiet 2>/dev/null; then
     IS_CONTAINER=1
     warn "Обнаружен контейнер (${VIRT}): swap, часть sysctl и reboot могут не работать."
     if [ "$CHECK_MODE" -eq 0 ]; then
-        confirm "Продолжить в контейнере?" || exit 1
+        confirm "Продолжить в контейнере?" || finish 1
     fi
 fi
 
-# FIX: ожидание dpkg с таймаутом (не бесконечный цикл).
+# Ожидание dpkg с таймаутом (не бесконечный цикл).
 log "Проверка блокировки dpkg..."
 if command -v fuser >/dev/null 2>&1; then
     DPKG_WAITED=0
@@ -451,7 +595,7 @@ if command -v fuser >/dev/null 2>&1; then
     while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do
         if [ "$DPKG_WAITED" -ge "$DPKG_TIMEOUT" ]; then
             err "dpkg занят более ${DPKG_TIMEOUT} сек (cloud-init/unattended-upgrades?)."
-            confirm "Продолжить принудительно? (риск конфликта пакетов)" || exit 1
+            confirm "Продолжить принудительно? (риск конфликта пакетов)" || finish 1
             break
         fi
         warn "dpkg занят фоновыми процессами, ждём 10 сек... (${DPKG_WAITED}/${DPKG_TIMEOUT})"
@@ -474,6 +618,8 @@ CUR_PUBKEY_AUTH="$(sshd_current pubkeyauthentication || true)"
 
 CUR_ALLOW_USERS="$(sshd -T 2>/dev/null \
     | awk '$1=="allowusers" {$1=""; sub(/^ +/,""); print; exit}' || true)"
+CUR_ALLOW_GROUPS="$(sshd -T 2>/dev/null \
+    | awk '$1=="allowgroups" {$1=""; sub(/^ +/,""); print; exit}' || true)"
 
 CUR_KEYS_ROOT="нет"
 [ -s /root/.ssh/authorized_keys ] && CUR_KEYS_ROOT="есть"
@@ -521,6 +667,8 @@ echo -e "    $(pad_right 'PermitRootLogin:'          $LABEL_WIDTH)${CUR_PERMIT_R
 echo -e "    $(pad_right 'PasswordAuthentication:'   $LABEL_WIDTH)${CUR_PASSWORD_AUTH:-<не задан>}"
 echo -e "    $(pad_right 'PubkeyAuthentication:'     $LABEL_WIDTH)${CUR_PUBKEY_AUTH:-<не задан>}"
 echo -e "    $(pad_right 'ssh.socket:'               $LABEL_WIDTH)${CUR_SSH_SOCKET}"
+[ -n "$CUR_ALLOW_USERS" ]  && echo -e "    $(pad_right 'AllowUsers:'  $LABEL_WIDTH)${CUR_ALLOW_USERS}"
+[ -n "$CUR_ALLOW_GROUPS" ] && echo -e "    $(pad_right 'AllowGroups:' $LABEL_WIDTH)${CUR_ALLOW_GROUPS}"
 echo ""
 echo -e "  ${YELLOW}SSH-ключи:${NC}"
 echo -e "    $(pad_right 'root:'                     $LABEL_WIDTH)${CUR_KEYS_ROOT}"
@@ -541,6 +689,9 @@ echo -e "    $(pad_right 'Swap:'                     $LABEL_WIDTH)${CUR_SWAP}"
 echo -e "    $(pad_right 'Временная зона:'           $LABEL_WIDTH)${CUR_TZ}"
 echo -e "    $(pad_right 'Виртуализация:'            $LABEL_WIDTH)${VIRT}"
 echo -e "    $(pad_right 'Внешний IPv4:'             $LABEL_WIDTH)${PUBLIC_IP}"
+if [ "$PUBLIC_IP" = "unknown" ]; then
+    info "curl/wget пока не установлены — IP будет уточнён после установки утилит."
+fi
 echo ""
 
 step_done
@@ -553,69 +704,83 @@ if [ "$CHECK_MODE" -eq 1 ]; then
     info "Режим --check: анализ завершён, изменения не вносились."
     echo -e "  ${YELLOW}Для полного прогона запустите:${NC} sudo $0"
     echo ""
-    exec 1>&3 2>&1
-    wait 2>/dev/null || true
-    exit 0
+    finish 0
 fi
 
 # ============================================================
-#  2. Обновление системы (FIX: ошибки не игнорируются молча)
+#  2. Обновление системы
 # ============================================================
 step_start "Обновление пакетов"
 run_timed "apt-get update" apt-get update || {
     warn "apt-get update завершился с ошибкой (сеть/репозитории?)."
-    confirm "Продолжить без обновления списков пакетов?" || exit 1
+    confirm "Продолжить без обновления списков пакетов?" || finish 1
 }
-run_timed "apt-get upgrade" apt-get -y \
+# full-upgrade: устанавливает и новые зависимости (ядра не held back).
+run_timed "apt-get full-upgrade" apt-get -y \
     -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" upgrade || {
+    -o Dpkg::Options::="--force-confold" full-upgrade || {
     err "Обновление пакетов не удалось — система может остаться уязвимой!"
-    confirm "Продолжить БЕЗ обновлений безопасности?" || exit 1
+    confirm "Продолжить БЕЗ обновлений безопасности?" || finish 1
 }
 run_timed "autoremove" apt-get -y autoremove || warn "autoremove завершился с ошибкой (некритично)."
 run_timed "autoclean"  apt-get -y autoclean  || warn "autoclean завершился с ошибкой (некритично)."
 step_done
 
 # ============================================================
-#  3. Установка утилит (FIX: +sudo, +python3-systemd для fail2ban)
+#  3. Установка утилит
 # ============================================================
 step_start "Установка утилит"
 if ! run_timed "apt-get install" apt-get install -y \
-    curl wget git unzip nano htop net-tools jq \
-    sudo ufw fail2ban python3-systemd \
+    openssh-server curl wget git unzip nano htop net-tools jq \
+    sudo ufw fail2ban python3-systemd psmisc \
     unattended-upgrades apt-listchanges needrestart \
     chrony auditd rkhunter; then
     err "Установка пакетов провалилась. Дальнейшие шаги могут быть неполными."
-    confirm "Продолжить?" || exit 1
+    confirm "Продолжить?" || finish 1
 fi
 
-command -v ufw            >/dev/null || { err "ufw не установлен, дальше нельзя"; exit 1; }
-command -v fail2ban-server >/dev/null || { err "fail2ban-server не установлен, дальше нельзя"; exit 1; }
-command -v visudo         >/dev/null || { err "sudo/visudo не установлен, дальше нельзя"; exit 1; }
+command -v sshd            >/dev/null || { err "sshd не установлен, дальше нельзя"; finish 1; }
+command -v ufw             >/dev/null || { err "ufw не установлен, дальше нельзя"; finish 1; }
+command -v fail2ban-server >/dev/null || { err "fail2ban-server не установлен, дальше нельзя"; finish 1; }
+command -v visudo          >/dev/null || { err "sudo/visudo не установлен, дальше нельзя"; finish 1; }
+
+# Уточняем внешний IP теперь, когда curl/wget точно есть.
+NEW_IP="$(get_public_ip)"
+if [ "$NEW_IP" != "unknown" ] && [ "$NEW_IP" != "$PUBLIC_IP" ]; then
+    PUBLIC_IP="$NEW_IP"
+    info "Внешний IPv4 уточнён: ${PUBLIC_IP}"
+fi
 step_done
 
 # ============================================================
-#  4. Swap и время (FIX: мягкая обработка ошибок/контейнеров)
+#  4. Swap и время
 # ============================================================
 step_start "Swap и время"
 if [ "$IS_CONTAINER" -eq 1 ]; then
     info "Контейнер — создание swap пропущено (swapon обычно запрещён)."
-elif [ -z "$(swapon --show 2>/dev/null || true)" ]; then
-    warn "Swap не найден. Создаём файл подкачки 2GB..."
-    if fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none; then
-        chmod 600 /swapfile
-        if mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
-            grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
-            log "Swap 2GB создан."
+elif [ -n "$(swapon --show 2>/dev/null || true)" ]; then
+    info "Swap уже настроен."
+else
+    AVAIL_KB="$(df -Pk / | awk 'NR==2 {print $4}')"
+    if [ "${AVAIL_KB:-0}" -lt 2621440 ]; then
+        warn "Свободно меньше 2.5 ГБ — создание swap 2GB пропущено (не забиваем диск)."
+    else
+        warn "Swap не найден. Создаём файл подкачки 2GB..."
+        if fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none; then
+            chmod 600 /swapfile
+            if mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+                grep -qE '^/swapfile[[:space:]]' /etc/fstab \
+                    || echo '/swapfile none swap sw,nofail 0 0' >> /etc/fstab
+                log "Swap 2GB создан (fstab: sw,nofail)."
+            else
+                warn "mkswap/swapon не удались (ограничения ядра/ФС). Удаляю /swapfile."
+                rm -f /swapfile
+            fi
         else
-            warn "mkswap/swapon не удались (ограничения ядра/ФС). Удаляю /swapfile."
+            warn "Не удалось создать файл подкачки (место/ФС?). Пропускаем."
             rm -f /swapfile
         fi
-    else
-        warn "Не удалось создать файл подкачки (место/ФС?). Пропускаем."
     fi
-else
-    info "Swap уже настроен."
 fi
 
 if command -v timedatectl >/dev/null 2>&1; then
@@ -738,12 +903,12 @@ if confirm "Создать non-root пользователя с правами s
         attempts=$((attempts + 1))
         if [ "$attempts" -gt 5 ]; then
             err "Слишком много неудачных попыток ввода имени."
-            exit 1
+            finish 1
         fi
         read -r -p "$(echo -e "${YELLOW}Имя пользователя: ${NC}")" NEW_USER < /dev/tty || true
         [ -z "$NEW_USER" ] && { warn "Пустое имя."; continue; }
         validate_username "$NEW_USER" || { warn "Недопустимое имя."; continue; }
-        # FIX: не даём sudo системным аккаунтам (uid < 1000).
+        # Не даём sudo системным аккаунтам (uid < 1000).
         if id "$NEW_USER" >/dev/null 2>&1; then
             existing_uid="$(id -u "$NEW_USER")"
             if [ "$existing_uid" -lt 1000 ]; then
@@ -757,30 +922,45 @@ if confirm "Создать non-root пользователя с правами s
 
     if id "$NEW_USER" >/dev/null 2>&1; then
         info "Пользователь $NEW_USER уже существует."
-        SUDO_DESC="существующие настройки (не изменялись)"
+        SUDO_DESC="существующий пользователь (добавлен в группу sudo)"
     else
         if adduser --disabled-password --gecos "" "$NEW_USER"; then
             USER_JUST_CREATED=1
             log "Пользователь $NEW_USER создан."
         else
             err "adduser не смог создать пользователя."
-            exit 1
+            finish 1
         fi
     fi
+
     USER_GROUP="$(id -gn "$NEW_USER" 2>/dev/null || echo "$NEW_USER")"
 
     if usermod -aG sudo "$NEW_USER"; then
         log "Пользователь $NEW_USER добавлен в группу sudo."
     else
         err "usermod завершился с ошибкой."
-        exit 1
+        finish 1
     fi
 
-    # FIX: sudo С ПАРОЛЕМ по умолчанию; NOPASSWD — только явный выбор.
+    # Если действует AllowGroups — добавляем пользователя в эти группы,
+    # иначе он не сможет войти даже с ключом.
+    if [ -n "$CUR_ALLOW_GROUPS" ]; then
+        for g in $CUR_ALLOW_GROUPS; do
+            if getent group "$g" >/dev/null 2>&1; then
+                if usermod -aG "$g" "$NEW_USER"; then
+                    info "Пользователь добавлен в группу '$g' (требование AllowGroups)."
+                fi
+            else
+                warn "Группа '$g' из AllowGroups не найдена локально — добавьте пользователя вручную."
+            fi
+        done
+    fi
+
+    # sudo С ПАРОЛЕМ по умолчанию; NOPASSWD — только явный выбор.
     if [ "$USER_JUST_CREATED" -eq 1 ]; then
         echo ""
-        echo -e "  ${CYAN}Рекомендуется: задать пароль и требовать его для sudo.${NC}"
-        echo -e "  ${CYAN}NOPASSWD = любой, кто получит доступ к аккаунту, получит root.${NC}"
+        echo -e "${CYAN}Рекомендуется: задать пароль и требовать его для sudo.${NC}"
+        echo -e "${CYAN}NOPASSWD = любой, кто получит доступ к аккаунту, получит root.${NC}"
         echo ""
         if confirm "Задать пароль пользователю и требовать его для sudo (рекомендуется)?"; then
             if set_user_password "$NEW_USER"; then
@@ -833,27 +1013,30 @@ if [ "$HAS_KEYS" -eq 1 ]; then
 else
     warn "SSH-ключи не найдены!"
     echo ""
-    echo -e "  ${CYAN}Лучший вариант — сгенерировать ключ НА СВОЁМ компьютере:${NC}"
-    echo -e "    ${GREEN}ssh-keygen -t ed25519 -C 'my-vps'${NC}"
-    echo -e "    ${GREEN}ssh-copy-id -p ${CUR_SSH_PORT} root@${PUBLIC_IP}${NC}"
-    echo -e "  ${CYAN}Затем перезапустите этот скрипт.${NC}"
+    echo -e "${CYAN}Лучший вариант — сгенерировать ключ НА СВОЁМ компьютере:${NC}"
+    echo -e "${GREEN}ssh-keygen -t ed25519 -C 'my-vps'${NC}"
+    echo -e "${GREEN}ssh-copy-id -p ${CUR_SSH_PORT} root@${PUBLIC_IP}${NC}"
+    echo -e "${CYAN}Затем перезапустите этот скрипт.${NC}"
     echo ""
-    # FIX: ключ генерируется с passphrase (интерактивно, ввод не попадает в лог),
+    # Ключ генерируется с passphrase (интерактивно, ввод не попадает в лог),
     # приватный ключ НЕ копируется в plaintext-файл.
     if confirm "Сгенерировать ed25519-ключ НА СЕРВЕРЕ (обязательно задайте passphrase)?"; then
         mkdir -p /root/.ssh; chmod 700 /root/.ssh
         if [ ! -f /root/.ssh/id_ed25519 ]; then
             echo -e "${YELLOW}Введите надёжную passphrase (НЕ оставляйте её пустой!).${NC}" >&3
             if ! ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 \
-                    -C "root@$(hostname)" < /dev/tty >&3 2>&3; then
+                 -C "root@$(hostname)" < /dev/tty >&3 2>&3; then
                 warn "Генерация ключа отменена/не удалась."
             fi
         else
             info "Ключ /root/.ssh/id_ed25519 уже существует — используем его."
-            warn "Если он был создан без passphrase — пересоздайте его вручную."
         fi
-
         if [ -s /root/.ssh/id_ed25519.pub ]; then
+            # Проверка: ключ без passphrase? (ssh-keygen -y -P "" succeed => пустая)
+            if ssh-keygen -y -P "" -f /root/.ssh/id_ed25519 >/dev/null 2>&1; then
+                warn "ВНИМАНИЕ: приватный ключ БЕЗ passphrase!"
+                warn "Любой, кто получит файл ключа, получит доступ. Пересоздайте ключ с passphrase."
+            fi
             touch /root/.ssh/authorized_keys
             chmod 600 /root/.ssh/authorized_keys
             grep -qxF "$(cat /root/.ssh/id_ed25519.pub)" /root/.ssh/authorized_keys \
@@ -861,13 +1044,14 @@ else
             HAS_KEYS=1
             echo ""
             echo -e "${YELLOW}Скопируйте приватный ключ на СВОЙ компьютер (в новом окне):${NC}"
-            echo -e "  ${GREEN}scp -P ${CUR_SSH_PORT} root@${PUBLIC_IP}:/root/.ssh/id_ed25519 ~/.ssh/my-vps_ed25519${NC}"
-            echo -e "  ${GREEN}chmod 600 ~/.ssh/my-vps_ed25519${NC}"
+            echo -e "${GREEN}scp -P ${CUR_SSH_PORT} root@${PUBLIC_IP}:/root/.ssh/id_ed25519 ~/.ssh/my-vps_ed25519${NC}"
+            echo -e "${GREEN}chmod 600 ~/.ssh/my-vps_ed25519${NC}"
             echo ""
             if confirm "Вы скопировали приватный ключ на свой компьютер?"; then
                 if confirm "Удалить приватный ключ с сервера (shred)? Рекомендуется."; then
                     shred -u /root/.ssh/id_ed25519 2>/dev/null || rm -f /root/.ssh/id_ed25519
                     log "Приватный ключ удалён с сервера. Публичный остался в authorized_keys."
+                    warn "shred на SSD/CoW-ФС не гарантирует физическое затирание — лучше генерировать ключ на клиенте."
                 else
                     warn "Приватный ключ остался на сервере: /root/.ssh/id_ed25519"
                     warn "Удалите его вручную после настройки клиента: shred -u /root/.ssh/id_ed25519"
@@ -885,16 +1069,20 @@ else
     fi
 fi
 
-# --- 5.3. Смена порта ---
+# --- 5.3. Смена порта (вне ephemeral-диапазона!) ---
 NEW_SSH_PORT=""
-if confirm "Сменить стандартный SSH-порт (22)?"; then
-    for _ in $(seq 1 20); do
-        C=$(shuf -i 10000-60000 -n 1)
+if confirm "Сменить стандартный SSH-порт (${CUR_SSH_PORT})?"; then
+    EPH_LO=32768; EPH_HI=60999
+    read -r EPH_LO EPH_HI < /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || true
+    for _ in $(seq 1 60); do
+        C=$(shuf -i 10000-32000 -n 1)
+        # Не попадаем в диапазон исходящих (ephemeral) портов.
+        if [ "$C" -ge "$EPH_LO" ] && [ "$C" -le "$EPH_HI" ]; then continue; fi
         if ! port_is_listening "$C" && [ "$C" != "$CUR_SSH_PORT" ]; then
             NEW_SSH_PORT="$C"; break
         fi
     done
-    [ -z "$NEW_SSH_PORT" ] && { err "Не удалось найти свободный порт."; exit 1; }
+    [ -z "$NEW_SSH_PORT" ] && { err "Не удалось найти свободный порт."; finish 1; }
     log "Сгенерирован новый SSH-порт: $NEW_SSH_PORT"
 fi
 
@@ -922,10 +1110,24 @@ else
     fi
 fi
 
-# FIX: если ключей нет вообще — не отрезаем root по паролю (защита от локаута).
+# Если ключей нет вообще — не отрезаем root по паролю (защита от локаута).
 if [ "$HAS_KEYS" -eq 0 ] && [ ${#KEYED_USERS[@]} -eq 0 ]; then
     ROOT_LOGIN_VAL="yes"
     ROOT_LOGIN_REASON="ключей нет — root по паролю сохранён, чтобы НЕ потерять доступ. Настройте ключи!"
+fi
+
+# Если действует AllowGroups и root в неё не входит — root и так заблокирован
+# существующей политикой; не обещаем его как аварийный вход.
+if [ -n "$CUR_ALLOW_GROUPS" ] && [ "$ROOT_LOGIN_VAL" != "no" ]; then
+    ROOT_IN_GROUPS=0
+    ROOT_GROUPS="$(id -nG root 2>/dev/null || true)"
+    for g in $CUR_ALLOW_GROUPS; do
+        case " $ROOT_GROUPS " in *" $g "*) ROOT_IN_GROUPS=1; break ;; esac
+    done
+    if [ "$ROOT_IN_GROUPS" -eq 0 ]; then
+        ROOT_LOGIN_VAL="no"
+        ROOT_LOGIN_REASON="root не входит в AllowGroups — вход root запрещён существующей политикой"
+    fi
 fi
 
 if [ "$DISABLE_PASSWORD" = "yes" ]; then
@@ -934,22 +1136,28 @@ else
     FINAL_PASSWORD_AUTH="yes"
 fi
 
-# FIX: AllowUsers включает существующих пользователей с ключами,
-# а также root, если ему разрешён вход по ключу (иначе — локаут).
-ALLOW_LIST=""
-if [ -n "$NEW_USER" ]; then
-    declare -a ALLOW_ARR=("$NEW_USER")
-    for ku in "${CUR_KEYED_USERS[@]}"; do
-        [ "$ku" = "$NEW_USER" ] && continue
-        ALLOW_ARR+=("$ku")
+# AllowUsers: существующий whitelist СОХРАНЯЕТСЯ (не удаляем!),
+# новый пользователь и root (если разрешён) добавляются к нему.
+# Если whitelist'а не было — не вводим новый (не отрезаем парольных юзеров).
+allow_add() {
+    local x="$1" e
+    for e in "${ALLOW_ARR[@]}"; do
+        [ "$e" = "$x" ] && return 0
     done
+    ALLOW_ARR+=("$x")
+}
+ALLOW_LIST=""
+if [ -n "$CUR_ALLOW_USERS" ]; then
+    declare -a ALLOW_ARR=()
+    for au in $CUR_ALLOW_USERS; do allow_add "$au"; done
+    [ -n "$NEW_USER" ] && allow_add "$NEW_USER"
     if [ -s /root/.ssh/authorized_keys ] && [ "$ROOT_LOGIN_VAL" != "no" ]; then
-        ALLOW_ARR+=("root")
+        allow_add "root"
     fi
     ALLOW_LIST="${ALLOW_ARR[*]}"
 fi
 
-# FIX: ОБЯЗАТЕЛЬНЫЙ тест входа по ключу ДО отключения пароля.
+# ОБЯЗАТЕЛЬНЫЙ тест входа по ключу ДО отключения пароля.
 if [ "$FINAL_PASSWORD_AUTH" = "no" ]; then
     GATE_USER="root"
     if [ -n "$NEW_USER" ] && [ -s "/home/${NEW_USER}/.ssh/authorized_keys" ]; then
@@ -994,13 +1202,14 @@ else
 fi
 
 if [ -n "$ALLOW_LIST" ]; then
-    if [ -z "$CUR_ALLOW_USERS" ]; then
-        echo -e "  $(pad_right 'AllowUsers' 24)<все> → ${ALLOW_LIST}"
-    elif [ "$CUR_ALLOW_USERS" = "$ALLOW_LIST" ]; then
+    if [ "$CUR_ALLOW_USERS" = "$ALLOW_LIST" ]; then
         echo -e "  $(pad_right 'AllowUsers' 24)${ALLOW_LIST} (без изменений)"
     else
         echo -e "  $(pad_right 'AllowUsers' 24)${CUR_ALLOW_USERS} → ${ALLOW_LIST}"
     fi
+fi
+if [ -n "$CUR_ALLOW_GROUPS" ]; then
+    echo -e "  $(pad_right 'AllowGroups' 24)${CUR_ALLOW_GROUPS} (сохранён)"
 fi
 
 echo -e "  ────────────────────────────────────────────────────────"
@@ -1016,7 +1225,7 @@ else
     echo -e "    • ${CYAN}PasswordAuthentication = yes${NC}"
     echo -e "      Вход по паролю остаётся разрешённым."
 fi
-echo -e "    • ${CYAN}Watchdog:${NC} автооткат SSH через $((WATCHDOG_TIMEOUT / 60)) мин без подтверждения входа."
+echo -e "    • ${CYAN}Watchdog:${NC} автооткат SSH через $((WATCHDOG_TIMEOUT / 60)) мин после завершения скрипта без подтверждения входа."
 echo ""
 
 # --- 5.6. Финальное подтверждение ---
@@ -1025,13 +1234,11 @@ if ! confirm "Применить эти изменения SSH?"; then
     warn "Конфиг sshd НЕ изменён. Сервис не перезапущен."
     echo ""
     warn "Скрипт завершён по запросу пользователя (SSH-план отклонён)."
-    exec 1>&3 2>&1
-    wait 2>/dev/null || true
-    exit 0
+    finish 0
 fi
 
 # --- 5.7. Применение конфигурации SSH ---
-# FIX: снимок + watchdog ДО любых изменений конфига.
+# Снимок + watchdog ДО любых изменений конфига.
 create_snapshot
 arm_ssh_watchdog
 
@@ -1050,37 +1257,25 @@ if [ -n "$NEW_SSH_PORT" ]; then
     chmod 600 /root/.new_ssh_port
 fi
 
-# --- Защита от перекрытия чужими drop-in ---
-CONFLICT_KEYS='^[[:space:]]*(PasswordAuthentication|PermitRootLogin|PubkeyAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|AllowUsers|AllowGroups|Port)[[:space:]]'
-
+# --- Защита от перекрытия чужими drop-in (Match-блоки не трогаем) ---
 shopt -s nullglob
 for f in "${SSHD_DIR}"/*.conf; do
     [ "$f" = "$HARDENING_CONF" ] && continue
-    if grep -Eq "$CONFLICT_KEYS" "$f"; then
-        backup_file "$f"
-        sed -i -E "s@${CONFLICT_KEYS}@# [hardening] &@" "$f"
-        info "Закомментированы конфликтующие директивы в ${f}"
-    fi
+    comment_conflicts "$f"
 done
 shopt -u nullglob
-
-if grep -Eq "$CONFLICT_KEYS" "$SSHD_CONFIG"; then
-    backup_file "$SSHD_CONFIG"
-    sed -i -E "s@${CONFLICT_KEYS}@# [hardening] &@" "$SSHD_CONFIG"
-    info "Закомментированы конфликтующие директивы в ${SSHD_CONFIG}"
-fi
+comment_conflicts "$SSHD_CONFIG"
 
 # --- Include в НАЧАЛО sshd_config ---
-if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*' "$SSHD_CONFIG"; then
+if ! grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*' "$SSHD_CONFIG"; then
     sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$SSHD_CONFIG"
     info "Include добавлен в начало ${SSHD_CONFIG}"
 fi
 
 # --- Пишем наш конфиг ---
-# FIX: ChallengeResponseAuthentication — совместимо и с OpenSSH 8.2/8.4
+# ChallengeResponseAuthentication — совместимо и с OpenSSH 8.2/8.4
 # (Ubuntu 20.04, Debian 11), и с новыми версиями (deprecated-алиас
-# KbdInteractiveAuthentication). KbdInteractiveAuthentication на старых
-# версиях — неизвестная директива, sshd -t падал бы.
+# KbdInteractiveAuthentication).
 cat > "$HARDENING_CONF" <<EOF
 # Сгенерировано hardening-скриптом $(date -Iseconds)
 
@@ -1107,8 +1302,10 @@ ClientAliveInterval 300
 ClientAliveCountMax 2
 EOF
 
-[ -n "$ALLOW_LIST" ]   && echo "AllowUsers ${ALLOW_LIST}" >> "$HARDENING_CONF"
-[ -n "$NEW_SSH_PORT" ] && echo "Port ${NEW_SSH_PORT}"      >> "$HARDENING_CONF"
+# FIX: Port записывается ВСЕГДА — кастомный порт не теряется при отказе от смены.
+echo "Port ${NEW_SSH_PORT:-${CUR_SSH_PORT}}" >> "$HARDENING_CONF"
+[ -n "$ALLOW_LIST" ]       && echo "AllowUsers ${ALLOW_LIST}"    >> "$HARDENING_CONF"
+[ -n "$CUR_ALLOW_GROUPS" ] && echo "AllowGroups ${CUR_ALLOW_GROUPS}" >> "$HARDENING_CONF"
 
 chown root:root "$SSHD_CONFIG" "$HARDENING_CONF"
 chmod 644 "$SSHD_CONFIG"
@@ -1123,13 +1320,13 @@ if ! sshd -t; then
     else
         err "ВНИМАНИЕ: даже исходный конфиг невалиден! Проверьте вручную: sshd -t"
     fi
-    exit 1
+    finish 1
 fi
 log "sshd -t OK (конфиг записан, но ещё не применён)"
 
-EXPECT_PORT="${NEW_SSH_PORT:-${CUR_SSH_PORT}}"
-if ! sshd -T 2>/dev/null | awk -v p="$EXPECT_PORT" '$1=="port" {print $2}' | grep -qx "$EXPECT_PORT"; then
-    warn "sshd -T не показывает порт ${EXPECT_PORT}. Возможные причины:"
+FINAL_EXPECT_PORT="${NEW_SSH_PORT:-${CUR_SSH_PORT}}"
+if ! sshd -T 2>/dev/null | awk '$1=="port" {print $2}' | grep -qx "$FINAL_EXPECT_PORT"; then
+    warn "sshd -T не показывает порт ${FINAL_EXPECT_PORT}. Возможные причины:"
     warn "  • активен ssh.socket (проверьте: systemctl status ssh.socket)"
     warn "  • Port перекрыт другим drop-in (проверьте: grep -rns '^Port' /etc/ssh/)"
 fi
@@ -1138,8 +1335,6 @@ fi
 ACTUAL_PASSWORD_AUTH="$(sshd_current passwordauthentication || true)"
 ACTUAL_PERMIT_ROOT_LOGIN="$(sshd_current permitrootlogin || true)"
 ACTUAL_SSH_PORT="$(sshd_current port || true)"
-ACTUAL_ALLOW_USERS="$(sshd -T 2>/dev/null \
-    | awk '$1=="allowusers" {$1=""; sub(/^ +/,""); print; exit}' || true)"
 
 MISMATCH=0
 if [ "$ACTUAL_PASSWORD_AUTH" != "$FINAL_PASSWORD_AUTH" ]; then
@@ -1159,8 +1354,8 @@ if [ "$ACTUAL_PERMIT_ROOT_LOGIN" != "$ROOT_LOGIN_VAL" ]; then
         | sed 's/^/    /' >&2 || true
     MISMATCH=1
 fi
-if [ -n "$NEW_SSH_PORT" ] && [ "$ACTUAL_SSH_PORT" != "$NEW_SSH_PORT" ]; then
-    warn "РАСХОЖДЕНИЕ: Port = ${ACTUAL_SSH_PORT}, ожидалось ${NEW_SSH_PORT}."
+if [ "$ACTUAL_SSH_PORT" != "$FINAL_EXPECT_PORT" ]; then
+    warn "РАСХОЖДЕНИЕ: Port = ${ACTUAL_SSH_PORT}, ожидалось ${FINAL_EXPECT_PORT}."
     warn "  Возможно, ssh.socket всё ещё активен: systemctl status ssh.socket"
     MISMATCH=1
 fi
@@ -1173,73 +1368,58 @@ fi
 step_done
 
 # ============================================================
-#  6. UFW (FIX: limit для SSH, точные проверки портов)
+#  6. План UFW (без изменений фаервола до финального подтверждения!)
 # ============================================================
-step_start "Подготовка правил UFW"
+step_start "Подготовка плана UFW"
 
-sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw || echo 'IPV6=yes' >> /etc/default/ufw
-
-UFW_STATUS_LINE="$(ufw status 2>/dev/null || true)"
-if [[ "$UFW_STATUS_LINE" == *"Status: active"* ]]; then
-    warn "UFW уже активен — команда reset удалит все текущие правила."
-    if ! confirm "Сбросить существующие правила UFW и начать заново?"; then
-        die "Отменено. Прервите выполнение и настройте UFW вручную."
+if [[ "$(ufw status 2>/dev/null || true)" == *"Status: active"* ]]; then
+    UFW_WAS_ACTIVE=1
+fi
+if [ "$UFW_WAS_ACTIVE" -eq 1 ]; then
+    warn "UFW уже активен: при применении текущие правила будут сброшены."
+    warn "Бэкап user.rules/user6.rules сохраняется в снимок конфигурации."
+    if ! confirm "Разрешить сброс правил UFW на этапе применения?"; then
+        die "Отменено. Фаервол НЕ изменён. Настройте UFW вручную и повторите."
     fi
 fi
 
-ufw --force reset >/dev/null 2>&1 || true
-ufw default deny incoming   || die "ufw default deny incoming упал"
-ufw default allow outgoing  || die "ufw default allow outgoing упал"
-ufw default deny routed     || die "ufw default deny routed упал"
+# Бэкап правил UFW в снимок (для восстановления при сбое применения).
+cp -a /etc/ufw/user.rules  "$SNAP_DIR/" 2>/dev/null || true
+cp -a /etc/ufw/user6.rules "$SNAP_DIR/" 2>/dev/null || true
 
-CURRENT_SSH_PORT="$(sshd_listening_port)"
-if [ -z "$CURRENT_SSH_PORT" ]; then
-    CURRENT_SSH_PORT="${CUR_SSH_PORT:-}"
+# Порт текущей SSH-сессии админа — самый надёжный ориентир.
+CURRENT_SSH_PORT=""
+if [ -n "${SSH_CONNECTION:-}" ]; then
+    CURRENT_SSH_PORT="$(printf '%s' "$SSH_CONNECTION" | awk '{print $4}')"
 fi
-CURRENT_SSH_PORT="${CURRENT_SSH_PORT:-22}"
-log "Текущий SSH-порт (слушает sshd): ${CURRENT_SSH_PORT}"
+[ -n "$CURRENT_SSH_PORT" ] || CURRENT_SSH_PORT="$(sshd_listening_port)"
+[ -n "$CURRENT_SSH_PORT" ] || CURRENT_SSH_PORT="${CUR_SSH_PORT:-22}"
+log "Текущий SSH-порт админ-сессии: ${CURRENT_SSH_PORT}"
 
-# FIX: старый порт открываем ДО рестарта и держим открытым до подтверждения входа.
-if [ -n "$NEW_SSH_PORT" ] && [ "$CURRENT_SSH_PORT" != "$NEW_SSH_PORT" ]; then
-    ufw limit "${CURRENT_SSH_PORT}"/tcp comment 'SSH OLD (temp)' \
-        || die "Не удалось открыть старый порт ${CURRENT_SSH_PORT}"
-    warn "Временно открыт старый порт ${CURRENT_SSH_PORT} (limit)."
-fi
+FINAL_UFW_SSH_PORT="${NEW_SSH_PORT:-${CURRENT_SSH_PORT}}"
 
-FINAL_UFW_SSH_PORT="${NEW_SSH_PORT:-${CURRENT_SSH_PORT:-22}}"
-# FIX: limit вместо allow — встроенная защита от brute-force.
-ufw limit "${FINAL_UFW_SSH_PORT}"/tcp comment 'SSH' \
-    || die "Не удалось открыть SSH-порт ${FINAL_UFW_SSH_PORT}"
-
-ufw allow 80/tcp  comment 'HTTP'          || die "ufw allow 80 упал"
-ufw allow 443/tcp comment 'HTTPS'         || die "ufw allow 443/tcp упал"
-ufw allow 443/udp comment 'QUIC/Hysteria2' || die "ufw allow 443/udp упал"
-
-if ! ufw_has_rule "${FINAL_UFW_SSH_PORT}"; then
-    err "UFW не содержит правила для порта ${FINAL_UFW_SSH_PORT}. Прерываем."
-    echo "--- ufw show added ---"
-    ufw show added 2>/dev/null || true
-    echo "--- ufw status verbose ---"
-    ufw status verbose || true
-    die "Проверка правил UFW не пройдена."
+OPEN_WEB=0
+if confirm "Открыть 80/tcp и 443 (tcp/udp) для веб-сервера/QUIC? (не нужно для чистого SSH-сервера)"; then
+    OPEN_WEB=1
 fi
 
-info "Правила подготовлены. Включение — в самом конце."
+info "Правила UFW будут применены в самом конце, после вашего подтверждения."
 step_done
 
 # ============================================================
-#  7. Fail2Ban (FIX: ignoreip += IP админа; sshd-ddos только при наличии фильтра)
+#  7. Fail2Ban
 # ============================================================
 step_start "Fail2Ban"
 backup_file /etc/fail2ban/jail.local
 
-F2B_PORT="${NEW_SSH_PORT:-${CURRENT_SSH_PORT:-22}}"
+F2B_PORT="${FINAL_UFW_SSH_PORT}"
 
-ADMIN_IP="$(printf '%s' "${SSH_CLIENT:-}" | awk '{print $1}')"
+ADMIN_IP="$(printf '%s' "${SSH_CLIENT:-${SSH_CONNECTION:-}}" | awk '{print $1}')"
 IGNORE_IPS="127.0.0.1/8 ::1"
 if [ -n "$ADMIN_IP" ] && [[ "$ADMIN_IP" =~ ^[0-9a-fA-F:.]+$ ]]; then
     IGNORE_IPS="$IGNORE_IPS $ADMIN_IP"
     info "Ваш текущий IP ${ADMIN_IP} добавлен в ignoreip (защита от самобана)."
+    warn "Если ваш IP динамический — при смене IP защита ignoreip перестанет действовать."
 fi
 
 cat > /etc/fail2ban/jail.local <<EOF
@@ -1286,12 +1466,13 @@ fail2ban-client status sshd 2>/dev/null || warn "fail2ban ещё не видит
 step_done
 
 # ============================================================
-#  8. Sysctl hardening (FIX: мягкое применение в контейнерах)
+#  8. Sysctl hardening
 # ============================================================
 step_start "Sysctl hardening"
 cat > /etc/sysctl.d/99-hardening.conf <<'EOF'
-net.ipv4.conf.all.rp_filter = 1
-net.ipv4.conf.default.rp_filter = 1
+# rp_filter=2 (loose): не ломает VPN/мультихоминг/асимметричную маршрутизацию
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
 net.ipv4.tcp_syncookies = 1
 net.ipv4.conf.all.accept_redirects = 0
 net.ipv4.conf.default.accept_redirects = 0
@@ -1355,14 +1536,15 @@ chmod 700 /root/.ssh 2>/dev/null || true
 chmod 600 /root/.ssh/authorized_keys 2>/dev/null || true
 rkhunter --update   --nocolors >/dev/null 2>&1 || true
 rkhunter --propupd  --nocolors >/dev/null 2>&1 || true
-log "rkhunter обновлён."
+log "rkhunter обновлён (базы сняты с текущего состояния системы)."
 
-SANITY_PORT="${ACTUAL_SSH_PORT:-${NEW_SSH_PORT:-${CURRENT_SSH_PORT:-22}}}"
+SANITY_PORT="${ACTUAL_SSH_PORT:-${FINAL_EXPECT_PORT}}"
 if ! port_is_listening "$SANITY_PORT"; then
-    warn "sshd не слушает ожидаемый порт ${SANITY_PORT}. Проверьте sshd -T и systemctl status ssh.socket."
-fi
-if ! ufw_has_rule "${SANITY_PORT}"; then
-    warn "UFW не содержит правила для ${SANITY_PORT}/tcp. Добавьте: ufw limit ${SANITY_PORT}/tcp"
+    if [ -n "$NEW_SSH_PORT" ] && [ "$SANITY_PORT" = "$NEW_SSH_PORT" ]; then
+        info "Новый порт ${NEW_SSH_PORT} ещё не слушается — это ожидаемо до рестарта SSH."
+    else
+        warn "sshd не слушает ожидаемый порт ${SANITY_PORT}. Проверьте sshd -T и systemctl status ssh.socket."
+    fi
 fi
 if [ -f /root/.ssh/id_ed25519 ]; then
     warn "На сервере остался приватный ключ /root/.ssh/id_ed25519 — удалите после копирования!"
@@ -1373,14 +1555,14 @@ step_done
 # ============================================================
 #  ИТОГОВАЯ СВОДКА
 # ============================================================
-FINAL_PORT="${ACTUAL_SSH_PORT:-${NEW_SSH_PORT:-${CURRENT_SSH_PORT:-22}}}"
+FINAL_PORT="${ACTUAL_SSH_PORT:-${FINAL_EXPECT_PORT}}"
 FINAL_USER="${NEW_USER:-root}"
 FINAL_TZ="$(timedatectl show -p Timezone --value 2>/dev/null || echo unknown)"
 LOGIN_VERIFIED=0
 
 echo ""
 echo -e "${GREEN}============================================================${NC}"
-echo -e "${GREEN}           НАСТРОЙКА СЕРВЕРА ЗАВЕРШЕНА!                     ${NC}"
+echo -e "${GREEN}           НАСТРОЙКА СЕРВЕРА ПОДГОТОВЛЕНА!                  ${NC}"
 echo -e "${GREEN}============================================================${NC}"
 echo ""
 echo -e "${YELLOW}📋 ИТОГ:${NC}"
@@ -1393,6 +1575,7 @@ echo -e "  • PasswordAuthentication:  ${RED}${ACTUAL_PASSWORD_AUTH:-${FINAL_PA
 echo -e "  • Часовой пояс:            ${GREEN}${FINAL_TZ}${NC}"
 echo -e "  • Лог:                     ${LOG_FILE}"
 echo -e "  • Снимок/откат:            ${SNAP_DIR} (bash rollback.sh)"
+echo -e "  • Бэкап правил UFW:        ${SNAP_DIR}/user.rules (+user6.rules)"
 
 [ -f /root/.ssh/id_ed25519 ] && \
     echo -e "  • Приватный ключ на сервере: ${RED}/root/.ssh/id_ed25519 — скопируйте и удалите!${NC}"
@@ -1406,34 +1589,54 @@ TOTAL_SEC=$((TOTAL_ELAPSED % 60))
 echo -e "  • Общее время выполнения:  ${GREEN}${TOTAL_MIN} мин ${TOTAL_SEC} сек${NC}"
 
 echo ""
-echo -e "${YELLOW}🔗 Подключение:${NC}"
+echo -e "${YELLOW}🔗 Подключение после применения:${NC}"
 echo -e "  ${GREEN}ssh -p ${FINAL_PORT} ${FINAL_USER}@${PUBLIC_IP}${NC}"
 echo ""
-echo -e "${YELLOW}📋 UFW будет применён (SSH через limit):${NC}"
-echo "--- ufw show added ---"
-ufw show added 2>/dev/null || true
-echo ""
-echo "--- ufw status verbose ---"
-ufw status verbose || true
+echo -e "${YELLOW}📋 ПЛАНИРУЕМЫЕ правила UFW (фаервол пока НЕ изменён):${NC}"
+echo "  default deny incoming / allow outgoing / deny routed"
+echo "  limit ${FINAL_UFW_SSH_PORT}/tcp  (SSH)"
+if [ -n "$NEW_SSH_PORT" ] && [ "$CURRENT_SSH_PORT" != "$NEW_SSH_PORT" ]; then
+    echo "  limit ${CURRENT_SSH_PORT}/tcp  (SSH OLD — временно, до подтверждения входа)"
+fi
+if [ "$OPEN_WEB" -eq 1 ]; then
+    echo "  allow 80/tcp, 443/tcp, 443/udp  (веб/QUIC)"
+fi
+if [ "$UFW_WAS_ACTIVE" -eq 1 ]; then
+    echo -e "  ${YELLOW}ВНИМАНИЕ: существующие правила UFW будут сброшены (бэкап в снимке).${NC}"
+fi
 echo ""
 
 if ! confirm "Применить UFW и перезапустить SSH?"; then
     warn "Отменено. Откатываю записанный SSH-конфиг к исходному..."
     cancel_watchdog "применение отменено пользователем"
     restore_ssh_snapshot
-    warn "UFW не включён. Включить вручную: ufw enable"
-    warn "Перезапуск SSH вручную: systemctl restart ssh"
-    exec 1>&3 2>&1
-    wait 2>/dev/null || true
-    exit 0
+    # Возвращаем и jail.local (фаервол мы не трогали — откатывать нечего).
+    if [ -f "$SNAP_DIR/jail.local" ]; then
+        cp -a "$SNAP_DIR/jail.local" /etc/fail2ban/jail.local
+    else
+        rm -f /etc/fail2ban/jail.local
+    fi
+    systemctl restart fail2ban 2>/dev/null || true
+    warn "UFW НЕ изменялся. SSH-конфиг восстановлен."
+    warn "Перезапуск SSH вручную (если нужен): systemctl restart ssh"
+    finish 0
 fi
 
 # ============================================================
 #  11. Применение
 # ============================================================
-log "Применение UFW..."
-ufw --force enable || die "ufw enable упал"
+log "Применение правил UFW..."
+if ! apply_ufw_rules; then
+    restore_ufw_backup
+    die "Не удалось подготовить правила UFW — исходные правила восстановлены."
+fi
+if ! ufw --force enable; then
+    restore_ufw_backup
+    die "ufw enable упал — исходные правила восстановлены."
+fi
 log "UFW включён."
+echo "--- ufw status verbose ---"
+ufw status verbose || true
 
 echo ""
 echo -e "${RED}============================================================${NC}"
@@ -1442,8 +1645,7 @@ echo -e "${RED}    НЕ закрывайте эту сессию до успеш
 echo -e "${RED}============================================================${NC}"
 echo ""
 
-# FIX: TOCTOU — проверяем, что новый порт не занят чужим процессом
-# прямо перед перезапуском (между выбором порта и рестартом могло пройти время).
+# TOCTOU: проверяем, что новый порт не занят чужим процессом прямо перед рестартом.
 if [ -n "$NEW_SSH_PORT" ] && port_is_listening "$NEW_SSH_PORT"; then
     if ! ss -tlnp 2>/dev/null | grep -E ":${NEW_SSH_PORT}[[:space:]]" | grep -q sshd; then
         err "Порт ${NEW_SSH_PORT} внезапно занят другим процессом — перезапуск SSH отменён!"
@@ -1472,18 +1674,14 @@ if service_restart_or_reload_ssh; then
         err "  journalctl -u ssh -u sshd --since '2 min ago' -n 50"
         err "Старый порт в UFW НЕ будет закрыт. Перезагрузка отменена."
         warn_watchdog_hint
-        exec 1>&3 2>&1
-        wait 2>/dev/null || true
-        exit 1
+        finish 1
     fi
     log "sshd слушает порт ${CHECK_PORT} — OK."
 else
     echo -e "${RED}❌ SSH не перезапущен. Проверьте: sshd -t; systemctl status ssh${NC}"
     warn "Старый порт в UFW НЕ будет закрыт."
     warn_watchdog_hint
-    exec 1>&3 2>&1
-    wait 2>/dev/null || true
-    exit 1
+    finish 1
 fi
 echo ""
 
@@ -1499,11 +1697,10 @@ if confirm "Вход по SSH с новыми настройками в НОВО
     cancel_watchdog "доступ подтверждён"
 
     if [ -n "$NEW_SSH_PORT" ] && [ "$CURRENT_SSH_PORT" != "$NEW_SSH_PORT" ]; then
-        # FIX: удаление по спецификации правила (limit/allow), без yes|pipe
-        # и без substring-багов в awk по номерам правил.
+        # Удаление по спецификации правила (limit/allow), без yes|pipe.
         ufw --force delete limit "${CURRENT_SSH_PORT}"/tcp >/dev/null 2>&1 \
           || ufw --force delete allow "${CURRENT_SSH_PORT}"/tcp >/dev/null 2>&1 \
-          || warn "Не удалось закрыть старый порт. Вручную: ufw delete allow ${CURRENT_SSH_PORT}/tcp"
+          || warn "Не удалось закрыть старый порт. Вручную: ufw delete limit ${CURRENT_SSH_PORT}/tcp"
         log "Старый порт ${CURRENT_SSH_PORT} закрыт. Доступен только ${FINAL_PORT}."
     fi
 else
@@ -1524,7 +1721,7 @@ fi
 echo -e "${GREEN}Спасибо!${NC}"
 
 # ============================================================
-#  Опциональная перезагрузка сервера (FIX: только после проверки входа).
+#  Опциональная перезагрузка сервера (только после проверки входа).
 # ============================================================
 echo ""
 if ! port_is_listening "${FINAL_PORT}"; then
@@ -1546,5 +1743,4 @@ else
 fi
 echo ""
 
-exec 1>&3 2>&1
-wait 2>/dev/null || true
+finish 0
