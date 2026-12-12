@@ -85,8 +85,8 @@ sudo ./setup.sh --check   # или -c
    `unattended-upgrades`, `apt-listchanges`, `needrestart`, `chrony`, `auditd`, `rkhunter`.
    После установки уточняется внешний IPv4.
 4. **Swap и время:** swap 2 ГБ создаётся только при свободных ≥ 2.5 ГБ (в контейнерах пропускается),
-   в fstab — `sw,nofail`. Часовой пояс выбирается интерактивно (меню + ручной ввод),
-   включается `chrony` или `systemd-timesyncd`.
+   в fstab — `sw,nofail`. Скрипт предлагает установить часовой пояс **UTC** (рекомендуется для серверов);
+   при отказе сохраняется текущий часовой пояс. Включается `chrony` или `systemd-timesyncd`.
 5. **SSH hardening** — см. ниже.
 6. **План UFW:** фаервол НЕ изменяется на этом шаге; правила применяются в самом конце.
 7. **Fail2Ban:** jail `sshd` (+ `sshd-ddos`, если фильтр есть), backend `systemd`, banaction `ufw`,
