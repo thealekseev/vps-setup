@@ -32,6 +32,8 @@
 #    14. Проверка входа по ключу с -o PasswordAuthentication=no
 #    15. 80/443 открываются только по явному согласию
 #    16. Проверка пустой passphrase у сгенерированного ключа
+#    17. Часовой пояс: предложение UTC (рекомендуется для серверов)
+#        вместо меню выбора зон; при отказе остаётся текущий
 # ============================================================
 
 set -Euo pipefail
@@ -788,85 +790,22 @@ if command -v timedatectl >/dev/null 2>&1; then
     CUR_TZ_NOW="${CUR_TZ_NOW:-UTC}"
     info "Текущий часовой пояс: ${CUR_TZ_NOW}"
 
-    if confirm "Сменить часовой пояс?"; then
-        declare -a TZ_CHOICES=()
-        TZ_CHOICES+=("${CUR_TZ_NOW}")
-        if [ -n "${TZ:-}" ] && [ "$TZ" != "$CUR_TZ_NOW" ]; then
-            TZ_CHOICES+=("${TZ}")
-        fi
-        for tz in \
-            "UTC" \
-            "Europe/Moscow" \
-            "Europe/Kyiv" \
-            "Europe/Minsk" \
-            "Europe/Berlin" \
-            "Europe/London" \
-            "Europe/Paris" \
-            "Europe/Lisbon" \
-            "Asia/Almaty" \
-            "Asia/Tashkent" \
-            "Asia/Tbilisi" \
-            "Asia/Yerevan" \
-            "Asia/Dubai" \
-            "Asia/Tokyo" \
-            "Asia/Shanghai" \
-            "Asia/Singapore" \
-            "America/New_York" \
-            "America/Los_Angeles" \
-        ; do
-            dup_flag=0
-            for x in "${TZ_CHOICES[@]}"; do
-                [ "$x" = "$tz" ] && { dup_flag=1; break; }
-            done
-            [ "$dup_flag" -eq 0 ] && TZ_CHOICES+=("$tz")
-        done
-
-        echo ""
-        echo -e "${YELLOW}Доступные варианты:${NC}"
-        idx=1
-        for tz in "${TZ_CHOICES[@]}"; do
-            marker=""
-            [ "$tz" = "$CUR_TZ_NOW" ] && marker=" ${GREEN}(текущий)${NC}"
-            [ "$tz" = "${TZ:-}" ] && [ "$tz" != "$CUR_TZ_NOW" ] && marker=" ${CYAN}(из окружения TZ)${NC}"
-            echo -e "  $(printf '%2d' "$idx")) ${tz}${marker}"
-            idx=$((idx + 1))
-        done
-        echo ""
-        echo -e "  ${CYAN}Введите номер из списка, либо свою зону вручную (например, Europe/Lisbon).${NC}"
-        echo -e "  ${CYAN}Пустой ввод — оставить ${CUR_TZ_NOW}.${NC}"
-        echo ""
-
-        read -r -p "$(echo -e "${YELLOW}Часовой пояс: ${NC}")" TZ_INPUT < /dev/tty || true
-
-        SELECTED_TZ=""
-        if [ -z "$TZ_INPUT" ]; then
-            info "Часовой пояс оставлен без изменений: ${CUR_TZ_NOW}"
-            SELECTED_TZ="$CUR_TZ_NOW"
-        elif [[ "$TZ_INPUT" =~ ^[0-9]+$ ]] \
-             && [ "$TZ_INPUT" -ge 1 ] \
-             && [ "$TZ_INPUT" -le "${#TZ_CHOICES[@]}" ]; then
-            SELECTED_TZ="${TZ_CHOICES[$((TZ_INPUT - 1))]}"
-        else
-            SELECTED_TZ="$TZ_INPUT"
-        fi
-
-        if [ "$SELECTED_TZ" != "$CUR_TZ_NOW" ]; then
-            if timedatectl list-timezones 2>/dev/null | grep -Fxq "$SELECTED_TZ"; then
-                if timedatectl set-timezone "$SELECTED_TZ" 2>/dev/null; then
-                    log "Часовой пояс установлен: ${SELECTED_TZ}"
+    case "$CUR_TZ_NOW" in
+        UTC|Etc/UTC|GMT|Etc/GMT)
+            info "Часовой пояс уже UTC — изменений не требуется."
+            ;;
+        *)
+            if confirm "Установить часовой пояс UTC (рекомендуется для серверов)?"; then
+                if timedatectl set-timezone UTC 2>/dev/null; then
+                    log "Часовой пояс установлен: UTC"
                 else
-                    warn "Не удалось установить ${SELECTED_TZ}. Оставляем ${CUR_TZ_NOW}."
+                    warn "Не удалось установить UTC. Оставляем ${CUR_TZ_NOW}."
                 fi
             else
-                warn "Часовой пояс '${SELECTED_TZ}' не найден в базе системы."
-                warn "Оставляем ${CUR_TZ_NOW}. Полный список: timedatectl list-timezones"
+                info "Часовой пояс оставлен без изменений: ${CUR_TZ_NOW}"
             fi
-        else
-            info "Часовой пояс не изменён: ${CUR_TZ_NOW}"
-        fi
-    else
-        info "Часовой пояс оставлен: ${CUR_TZ_NOW}"
-    fi
+            ;;
+    esac
 else
     warn "timedatectl недоступен — пропускаем настройку часового пояса"
 fi
